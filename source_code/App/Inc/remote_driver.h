@@ -158,6 +158,33 @@ void Remote_Process(float dt);
 
 bool rc_is_valid(void);
 
+/* ── Coins du stick droit, pour les combinaisons de commandes au sol ──
+ * Le stick droit (CH1 roulis, CH2 tangage) est à ressort : il revient toujours
+ * au centre. Une commande qui exige de le TENIR dans un coin (en plus d'un ou
+ * deux poussoirs) ne peut donc pas partir par accident ; les coins sont plus
+ * faciles à tenir qu'une butée simple (le stick se cale dedans).
+ * Lecture sur rc_ch (bruts, mis à jour par Remote_Process) : gauche / bas
+ * ≈ 191, droite / haut ≈ 1792 si les voies ne sont pas inversées dans EdgeTX.
+ * Attribution actuelle :
+ *   haut-gauche  + SA + SD, gaz bas, 2 s → calibration accel (accel_calib.c)
+ *   bas-gauche   + SA seul, gaz bas, 2 s → dump blackbox     (blackbox.c)
+ *   bas-droite   + SD seul, gaz bas, 5 s → effacement flash  (blackbox.c)
+ *   haut-droite  : libre */
+#define RC_STICK_CH_ROLL    0U      /* CH1 */
+#define RC_STICK_CH_PITCH   1U      /* CH2 */
+#define RC_STICK_LOW        400U    /* en butée gauche / bas en dessous */
+#define RC_STICK_HIGH       1600U   /* en butée droite / haut au-dessus */
+
+typedef enum {
+    RC_CORNER_NONE = 0,             /* centre, butée simple ou entre deux */
+    RC_CORNER_TOP_LEFT,
+    RC_CORNER_TOP_RIGHT,
+    RC_CORNER_BOTTOM_LEFT,
+    RC_CORNER_BOTTOM_RIGHT,
+} rc_corner_t;
+
+rc_corner_t rc_right_stick_corner(void);
+
 /* Exposées si besoin en dehors du driver (tests, telemetry custom, etc.) */
 void    crsf_unpack_channels(const uint8_t *payload, uint16_t out[16]);
 uint8_t crsf_crc8(const uint8_t *data, uint8_t len);

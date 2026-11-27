@@ -39,6 +39,9 @@
 #include "motor_test.h"
 #include "esc_calib.h"
 #include "fast_loop.h"
+#include "blackbox.h"
+#include "battery.h"
+#include "buzzer.h"
 
 /* USER CODE END Includes */
 
@@ -143,6 +146,7 @@ int main(void)
   MX_USART2_UART_Init();
   MX_TIM1_Init();
   MX_TIM3_Init();
+  MX_SPI2_Init();
   /* USER CODE BEGIN 2 */
 
   /* ── Séquence de boot applicative (ordre important) ──────────────────────
@@ -153,24 +157,34 @@ int main(void)
    * 2. Remote_Init     : démarre la réception CRSF (DMA + IRQ IDLE USART2). Non bloquant :
    *                      ne fait PAS attendre la radio, les trames arrivent ensuite en tâche de fond.
    * 3. Config_Load     : lit la config sauvegardée (flash secteur 11) → g_config.
+   *    Blackbox_Init   : flash W25Q128 (SPI2) reconnue, fin des données retrouvée (~3 ms).
+   *    Battery_Init    : active l'ADC1 (V_BAT sur PC5 + VREFINT), non bloquant.
    *    FastLoop_Init   : compteur de cycles DWT, avant les premières IRQ DMA de l'ICM.
    * 4. ICM42688_Init   : config IMU + self-test + calibration GYRO automatique (BLOQUANT
    *                      quelques secondes, drone IMMOBILE requis), puis lance la lecture DMA (ICM42688_ODR_HZ = 1 kHz).
    * 5. AccelCal_Init   : applique la calibration ACCEL sauvegardée (ne lance aucune calibration).
-   * 6. Boucle          : slow loop ~500 Hz (RC, armement sur SF, test moteurs par SD,
+   * 6. Boucle          : slow loop ~500 Hz (batterie, RC, armement sur SF, test moteurs par SD,
    *                      calibration accel par SA+SD gaz bas, calibration ESC par SA+SD
-   *                      gaz haut), puis prints debug dans le temps libre.
+   *                      gaz haut) ; à chaque tour, blackbox (session = armé ou calibration
+   *                      ESC, vidage du tampon vers la flash, dump / effacement à la radio) ;
+   *                      puis prints debug dans le temps libre.
    *    La boucle rapide 1 kHz (fast_loop.c) tourne, elle, dans l'IRQ DMA de l'ICM, et
    *    émet l'impulsion ESC à chaque itération.
    *
    * Aucune calibration ESC au boot : elle se fait volontairement à la radio, HÉLICES
    * DÉMONTÉES (esc_calib.c). */
 
+  Buzzer_Init();          /* PC13 au repos selon la polarité du module (buzzer.h) */
+
   ESC_Init();             /* sorties armées à l'arrêt, n'émet rien, sans risque */
 
   Remote_Init();
 
   Config_Load();          /* config persistante (flash secteur 11) → g_config */
+
+  Blackbox_Init();        /* flash SPI2 : avant la fast loop qui produit les trames */
+
+  Battery_Init();         /* ADC1 : tension batterie (pont 100k/10k sur PC5) + VREFINT */
 
   FastLoop_Init();         /* DWT : dt réel et budget CPU de la boucle rapide */
   ICM42688_Init();
@@ -192,16 +206,23 @@ int main(void)
      * l'ISR, cadencée par le DRDY de l'ICM. */
     float slow_dt;
     if (period_elapsed(&slow_last_ms, SLOW_LOOP_PERIOD_MS, &slow_dt)) {
+      Battery_Process(slow_dt);  /* tension batterie, éléments, alarmes (AVANT Security_Process) */
       Remote_Process(slow_dt);   /* RC : canaux, axes, failsafe */
       Security_Process();        /* armement / désarmement, APRÈS Remote_Process */
       MotorTest_Process();       /* test moteurs (armé + SD), HÉLICES DÉMONTÉES */
       EscCal_Process();          /* calibration ESC (désarmé, gaz haut, SA+SD 2 s) */
       AccelCal_Process();        /* calibration accel (SA+SD 2 s) */
+      Buzzer_Process();          /* motifs du buzzer (alarmes batterie) */
     }
+
+    /* À chaque tour (pas seulement à 500 Hz) : le débit flash de la blackbox
+     * en a besoin. */
+    Blackbox_Process();          /* session, tampon → flash, dump / effacement (SC + SA / SD) */
 
     /* Temps libre : prints debug (bloquants mais préemptables par toutes les IRQ) */
     if (debug_imu)  ICM42688_Debug_Process();
     if (debug_loop) FastLoop_Debug_Process();
+    if (debug_bat)  Battery_Debug_Process();
   }
   /* USER CODE END 3 */
 }

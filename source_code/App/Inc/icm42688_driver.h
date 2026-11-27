@@ -270,7 +270,11 @@
 #define ICM_OFFUSER4            0x7BU   /* [7:4] ACCEL_X[11:8] | [3:0] GYRO_Z[11:8] */
 
 #define CAL_NSAMPLES            500U
-#define CAL_MAX_ATTEMPTS        5U
+#define CAL_TIMEOUT_MS          20000U  /* attente max de l'immobilité au boot ; au-delà : échec,
+                                         * armement refusé (security.c). Avant : 5 essais
+                                         * (~3,5 s), puis on continuait SANS compensation
+                                         * (~10 °/s de biais brut). */
+#define CAL_WAIT_PRINT_MS       2000U   /* message "bouge pas" au plus toutes les 2 s */
 #define CAL_SPAN_MAX_LSB        60.0f   /* crête-crête max / axe (~3,7 dps)      */
 #define CAL_HALF_DIFF_MAX       15.0f   /* écart moyenne 1re/2e moitié (~0,9 dps)*/
 #define CAL_BIAS_MAX_LSB        1000.0f /* ~61 dps (registre : ±64 dps)          */
@@ -471,6 +475,10 @@ void ICM42688_Debug_Process(void);
 void ICM42688_Init(void);
  
 bool ICM42688_CalibrateGyro(void); 
+/* Résultat de la calibration gyro du boot : false = biais NON compensé
+ * (carte jamais immobile pendant CAL_TIMEOUT_MS, biais hors plage, offset sans
+ * effet). Security refuse alors l'armement. */
+bool ICM42688_GyroCalOk(void);
 float ICM42688_GetAccelNormRefLsb(void);
 
 /**

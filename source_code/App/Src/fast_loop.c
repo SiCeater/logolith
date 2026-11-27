@@ -7,9 +7,14 @@
  * de l'ICM), donc une fois par échantillon IMU, juste après la conversion et la
  * calibration des données (icm42688.gx…). Priorité NVIC 1, la plus haute du
  * firmware : rien ne la préempte sauf EXTI4 au même niveau, qui attend.
- * C'est ici que viendront filtres gyro, PID rate et mixeur. La sortie ESC est
- * déclenchée en FIN d'itération (ESC_Update) : l'impulsion OneShot125 part
- * quelques µs après le calcul, avec un retard fixe (voir esc_driver.c).
+ * Ordre d'une itération :
+ *   1. dt réel et horodatage (DWT) ;
+ *   2. chaîne gyro du chemin de contrôle (gyro_filter.c) → gyro_pi, gyro_d ;
+ *   3. (à venir) PID rate → mixeur ;
+ *   4. ESC_Update : l'impulsion OneShot125 part quelques µs après le calcul,
+ *      avec un retard fixe (voir esc_driver.c) ;
+ *   5. Blackbox_Log : APRÈS l'impulsion, pour ne pas la retarder (~1-2 µs) ;
+ *   6. stats.
  *
  * ── Mesure avec le compteur de cycles DWT ────────────────────────────────
  * DWT->CYCCNT compte les cycles CPU (168 MHz → 5,95 ns), 32 bits, reboucle
@@ -34,6 +39,8 @@
 #include "debug.h"
 #include "icm42688_driver.h"   /* ICM42688_ODR_HZ */
 #include "esc_driver.h"        /* ESC_Update */
+#include "gyro_filter.h"
+#include "blackbox.h"
 #include <string.h>
 
 #define CPU_HZ          168000000UL
@@ -41,6 +48,13 @@
 
 /* dt réel de la dernière itération (s), à utiliser par filtres / PID */
 volatile float fast_loop_dt = 1.0f / (float)ICM42688_ODR_HZ;
+
+/* ── Horodatage en µs pour la blackbox (ISR uniquement) ──
+ * Cumul des périodes en cycles converti en µs avec reste : pas de division
+ * 64 bits dans l'ISR, pas de dérive. Reboucle après ~71 min (uint32 µs). */
+static uint32_t t_us;
+static uint32_t t_rem_cyc;
+static uint32_t exe_prev;       /* temps d'exécution de l'itération précédente */
 
 /* ── Stats en cours d'accumulation (ISR uniquement) ── */
 static uint32_t t_prev;
@@ -67,6 +81,10 @@ void FastLoop_Init(void)
     CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
     DWT->CYCCNT = 0;
     DWT->CTRL  |= DWT_CTRL_CYCCNTENA_Msk;
+
+    /* Coefficients des filtres pour la fréquence NOMINALE de la boucle
+     * (portabilité : rien n'est codé en dur dans gyro_filter / filter). */
+    GyroFilter_Init((float)ICM42688_ODR_HZ);
 }
 
 uint32_t FastLoop_Cycles(void)
@@ -84,9 +102,18 @@ void FastLoop_Run(uint32_t t_entry)
     }
     t_prev    = t_entry;
     have_prev = true;
+    t_rem_cyc += per;
+    t_us      += t_rem_cyc / (CPU_HZ / 1000000UL);
+    t_rem_cyc %= (CPU_HZ / 1000000UL);
+
+    /* ── Chaîne gyro du chemin de contrôle ── */
+    {
+        const float g[3] = { icm42688.gx, icm42688.gy, icm42688.gz };
+        GyroFilter_Update(g);
+    }
 
     /* ──────────────────────────────────────────────────────────────────
-     * ICI, plus tard : filtres gyro → PID rate → mixeur
+     * ICI, plus tard : PID rate (P/I sur gyro_pi, D sur gyro_d) → mixeur
      * (commande d'arrêt si !Security_IsArmed()).
      * ────────────────────────────────────────────────────────────────── */
 
@@ -94,8 +121,13 @@ void FastLoop_Run(uint32_t t_entry)
      * appelée : sans elle, aucun signal ne sort (TIM8 en one-pulse). */
     ESC_Update();
 
+    /* Trame blackbox (ne fait rien hors session). exe_prev : le temps de
+     * CETTE itération n'est pas encore connu. */
+    Blackbox_Log(t_us, exe_prev);
+
     /* ── Stats (à garder en dernier : mesure tout ce qui précède) ── */
     uint32_t exe = DWT->CYCCNT - t_entry;
+    exe_prev = exe;
     if (per == 0U) return;               /* 1re itération : pas encore de période */
 
     if (n == 0U) { per_min = per_max = per; per_sum = 0; exe_max = 0; exe_sum = 0; }
@@ -110,6 +142,7 @@ void FastLoop_Run(uint32_t t_entry)
             snap.n = n;
             snap.per_min = per_min; snap.per_max = per_max; snap.exe_max = exe_max;
             snap.per_sum = per_sum; snap.exe_sum = exe_sum;
+            __DMB();                     /* instantané complet avant le flag (-O2) */
             snap_ready = true;           /* en dernier */
         }
         n = 0;
@@ -150,7 +183,9 @@ static uint8_t put(char *out, const char *s)
 void FastLoop_Debug_Process(void)
 {
     if (!snap_ready) return;
+    __DMB();                    /* lire le flag AVANT les données (-O2) */
     fl_stats_t s = snap;
+    __DMB();
     snap_ready = false;
 
     uint32_t per_avg = (uint32_t)(s.per_sum / s.n);

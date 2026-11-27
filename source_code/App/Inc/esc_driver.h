@@ -37,5 +37,6 @@ void ESC_RL_MS(uint16_t x);
 /* Position des pads (vu de dessus, avant = caméra) : M1 = RL, M2 = FL, M3 = RR, M4 = FR. */
 void ESC_Set_Pad(uint8_t pad, uint16_t cmd);   /* pad 1..4 = M1..M4 (sérigraphie) */
 void ESC_Stop_All(void);                        /* commande d'arrêt sur les 4 sorties */
+uint16_t ESC_Get_Cmd(uint8_t pad);              /* dernière commande rangée pour M1..M4 (0 si pad invalide), lecture pour la blackbox */
 
 #endif

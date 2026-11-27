@@ -62,7 +62,7 @@ void MX_GPIO_Init(void)
   LL_GPIO_SetOutputPin(ICM42688_SPI1_CS_GPIO_Port, ICM42688_SPI1_CS_Pin);
 
   /**/
-  LL_GPIO_SetOutputPin(N_R_LED_GPIO_Port, N_R_LED_Pin);
+  LL_GPIO_SetOutputPin(GPIOB, FLASH_SPI2_CS_Pin|N_R_LED_Pin);
 
   /**/
   GPIO_InitStruct.Pin = BUZZER_Pin|N_B_LED_Pin;
@@ -79,6 +79,14 @@ void MX_GPIO_Init(void)
   GPIO_InitStruct.OutputType = LL_GPIO_OUTPUT_PUSHPULL;
   GPIO_InitStruct.Pull = LL_GPIO_PULL_NO;
   LL_GPIO_Init(ICM42688_SPI1_CS_GPIO_Port, &GPIO_InitStruct);
+
+  /**/
+  GPIO_InitStruct.Pin = FLASH_SPI2_CS_Pin;
+  GPIO_InitStruct.Mode = LL_GPIO_MODE_OUTPUT;
+  GPIO_InitStruct.Speed = LL_GPIO_SPEED_FREQ_HIGH;
+  GPIO_InitStruct.OutputType = LL_GPIO_OUTPUT_PUSHPULL;
+  GPIO_InitStruct.Pull = LL_GPIO_PULL_NO;
+  LL_GPIO_Init(FLASH_SPI2_CS_GPIO_Port, &GPIO_InitStruct);
 
   /**/
   GPIO_InitStruct.Pin = N_R_LED_Pin;

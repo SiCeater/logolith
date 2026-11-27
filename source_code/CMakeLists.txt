@@ -52,6 +52,27 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     ${USER_SOURCES}
 )
 
+# Boucle rapide compilée en -O2 même en Debug (décision du 22/11/2026).
+# Mesuré au banc en -O0 : chaîne IRQ 23 µs au repos, 41 µs en enregistrement
+# blackbox (10 µs avant filtres + blackbox). En -O0 chaque appel de filtre,
+# chaque accès de struct passe par la pile, et le cache ART de la flash
+# (1 Ko) est froid à chaque IRQ : moins de code = moins de défauts de cache.
+# Ces options viennent APRÈS CMAKE_C_FLAGS_DEBUG sur la ligne de commande :
+# le -O2 l'emporte sur le -O0. Le reste du firmware reste en -O0 (pas-à-pas).
+# /!\ À -O2, tout échange ISR ↔ boucle doit être correct (volatile + barrière
+# __DMB autour des boîtes aux lettres) : -O0 masquait ces fautes.
+set(FAST_PATH_SOURCES
+    ${CMAKE_SOURCE_DIR}/App/Src/fast_loop.c
+    ${CMAKE_SOURCE_DIR}/App/Src/filter.c
+    ${CMAKE_SOURCE_DIR}/App/Src/gyro_filter.c
+    ${CMAKE_SOURCE_DIR}/App/Src/blackbox.c
+    ${CMAKE_SOURCE_DIR}/App/Src/icm42688_driver.c
+    ${CMAKE_SOURCE_DIR}/App/Src/accel_calib.c
+    ${CMAKE_SOURCE_DIR}/App/Src/esc_driver.c
+    ${CMAKE_SOURCE_DIR}/App/Src/battery.c       # Battery_GetMillivolts / GetState lus par Blackbox_Log
+)
+set_source_files_properties(${FAST_PATH_SOURCES} PROPERTIES COMPILE_OPTIONS "-O2")
+
 # Add include paths
 target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
     ${CMAKE_SOURCE_DIR}/App/Inc

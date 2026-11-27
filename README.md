@@ -64,7 +64,9 @@ Like the rest of Aerolith — frame, ESCs and flight controller — Same philoso
 | Barometer | LPS22HH | SPI3 (shared with the OSD) | in progress |
 | Optical flow | PMW3901 | SPI2, MOTION → EXTI1 | (planned for future F7 based custom FC) |
 | Rangefinder | VL53L1X (height above ground for optical flow) | I2C | (planned for future F7 based custom FC) |
-| Blackbox | W25Q128 SPI flash (16 MB) | SPI2 | in progress |
+| Blackbox | W25Q128JV SPI flash (16 MB) | SPI2 @ 21 MHz, CS on PB12 | in progress |
+| Battery voltage | 100 kΩ / 10 kΩ divider (÷ 11, 36.3 V full scale) | ADC1 IN15 (PC5) + VREFINT | in progress |
+| Buzzer | HW-508 module (TMB12A05 active buzzer, 5 V) through a transistor | PC13 (GPIO) | in progress |
 | OSD | AT7456ELAH | SPI3 | in progress |
 | RC link | ExpressLRS 2.4 GHz, CRSF @ 420 kbaud | UART, DMA circular + IDLE | ✅ |
 | GPS + compass | u-blox M10 module with integrated magnetometer (QMC5883L / IST8310 class), mast-mounted away from power wiring | UART4 (GNSS), I2C (compass) | planned |
@@ -125,14 +127,20 @@ A BNO085 fusion chip was evaluated and dropped: running two different MEMS devic
 ICM-42688-P (inside the chip):
 ADC → decimation 32 kHz → factory notch → anti-alias filter → user offset → UI filter → ODR
 
-Firmware:
-gyro → bias tracking → notch(es) → low-pass → rate PID (P, I)
-                                └→ D-term notch / low-pass → rate PID (D)
+Firmware (control path, at the loop rate):
+gyro → notch 1 → notch 2 ─┬→ Butterworth low-pass 100 Hz → rate PID (P, I)
+     (both off until       └→ PT1 low-pass 50 Hz ────────→ rate PID (D, on the measurement only)
+      spectra are measured)
 ```
 
-- **Inside the sensor.** The anti-alias filter runs at 32 kHz, before decimation to the output data rate, so the chip can decimate cleanly in one place. It is currently set to ≈ 1 kHz (3 dB). The factory notch only targets the MEMS sense resonance (1–3 kHz) and is useless against motor noise. **Motor harmonic rejection is therefore done in software.**
+- **Inside the sensor.** The anti-alias filter runs at 32 kHz, before decimation to the output data rate, so the chip can decimate cleanly in one place. It is set to 213 Hz, followed by a 2nd-order UI filter at 493 Hz. The factory notch only targets the MEMS sense resonance (1–3 kHz) and is useless against motor noise. **Motor harmonic rejection is therefore done in software.**
 - **Expected spectrum.** The 640 KV tri-blade props spin at ≈ 126 Hz at full throttle on 4S (estimate, to be measured). Each arm is a pair of 4 mm beams 30° apart, so each blade crosses two obstacles per turn. The resulting pulse pattern repeats every 120°: lines are expected at 3×, 9× and 12× the rotation frequency (12× reinforced), while 6× should cancel. This is to be confirmed by blackbox spectrograms.
 - **Folded lines.** At a 1 kHz loop rate, high harmonics fold below Nyquist, and the signature of a folded line is a frequency that *falls* as throttle rises. Folding is deterministic, so once motor RPM is known, a notch can be placed on the computed folded frequency.
+- **Starting cutoffs** (computed discrete responses at 1 kHz):
+  - P / I path, 2nd-order Butterworth at 100 Hz: −11.8° at 15 Hz, −5.7 dB at 126 Hz, −35.5 dB at 379 Hz. The bilinear transform's zero at Nyquist helps here: the analog equivalent only reaches −23 dB at 379 Hz;
+  - D path, PT1 at 50 Hz: −14° at 15 Hz, −15.5 dB at 379 Hz.
+
+  A low-pass filter cannot remove the 1× line (126 Hz) without costing tens of degrees of phase: that is the notches' job. Every cutoff is a parameter, and filters take `fc` and `fs` and compute their coefficients at init.
 - **Now, without RPM telemetry**: low-pass filtering plus blackbox measurement, then either a throttle-indexed notch (from a bench RPM vs throttle curve) or a home-made dynamic notch.
 - **Later, with bidirectional DShot**: a per-motor RPM filter on the 1× and 3× harmonics (per motor, because on a coaxial X8 the lower props spin faster in the upper props' wash).
 
@@ -185,21 +193,22 @@ Legend: ✅ done and verified on hardware · 🔧 in progress · 📋 planned
 | System clock, debug/flash by STLink V3, USB DFU Flashing| ✅ | 168 MHz from 8 MHz HSE |
 | ICM-42688-P driver | ✅ | Multi-bank register map (banks 0/1/2/4), low-noise mode, gyro ±2000 dps and accel ±16 g both @ 1 kHz ODR (decimated inside the chip), gyro anti-alias filter 213 Hz, UI_DRDY on INT2, 13-byte DMA burst. A single `ICM42688_ODR_HZ` constant drives every rate-dependent setting. A lost DMA transfer is detected and restarted |
 | ICM-42688-P self-test | ✅ | MEMS self-test passes on gyro and accel |
-| Boot gyro calibration | ✅ | Bias measured at rest and written to the sensor's `OFFSET_USER` registers (~0.6 s, board still) |
-| Accel calibration | ✅ | An accelerometer calibration (6 poses calibration) is needed on every new mounted chassis to suppress mounting related physical offsets and in sensors naturals offsets. Verified on the bench: started from the radio (SA+SD held 2 s, throttle low), faces detected automatically in any order, bias + full 3×3 scale/cross-axis matrix, sanity checks, applied to every IMU sample in the DMA callback |
+| Boot gyro calibration | ✅ (retry logic 🔧) | Bias measured at rest and written to the sensor's `OFFSET_USER` registers (~0.6 s, board still). The calibration waits up to 20 s for the board to be still, with the red LED blinking meanwhile. Arming is refused if the calibration failed, or if the gyro does not read ≈ 0 (< 3 °/s per axis) when arming. That last check catches a slow, steady motion learned as bias |
+| Accel calibration | ✅ | An accelerometer calibration (6 poses calibration) is needed on every new mounted chassis to suppress mounting related physical offsets and in sensors naturals offsets. Verified on the bench: started from the radio (right stick held in the top-left corner + SA+SD for 2 s, throttle low), faces detected automatically in any order, bias + full 3×3 scale/cross-axis matrix, sanity checks, applied to every IMU sample in the DMA callback |
 | Persistent config storage | ✅ | Verified on the bench (calibration reloaded after reboot): flash sector 11 reserved (the link fails if the firmware grows into it), append-only log with CRC32, survives reflashing (except a full-chip erase) |
 | 1 ms timebase (SysTick) | ✅ | SysTick interrupt enabled (see design rule 7), confirmed on hardware (measured IMU rate consistent with the ICM clock tolerance) |
 | ELRS / CRSF receiver driver | ✅ | DMA circular buffer + IDLE interrupt, 3-state parser, CRC8 (DVB-S2), RC channels / link statistics / device frames, arming gated on link quality |
 | Gated Mahony | 🔧 | |
-| Gyro / D-term filtering | 📋 | Low-pass first; notches placed from blackbox spectra (expected lines 3×, 9×, 12× rotation frequency) |
-| Fast loop timing | ✅ | Runs at the end of the IMU DMA interrupt, hardware-timed by the sensor; real `dt` from the DWT cycle counter. Measured at 1 kHz: 996 Hz (ICM clock 0.4 % slow), period jitter ±0.1 µs, whole IMU chain 10.3 µs average / 11.2 µs max, i.e. 1.0 % CPU with the loop still empty. Gyro noise at rest visibly lower than at 8 kHz (anti-alias filter 997 → 213 Hz) |
+| Gyro / D-term filtering | 🔧 | Filter library done (PT1, biquad low-pass / notch, bilinear with prewarp, DF2T; host-tested against theory). Control chain in the fast loop: 2 notch slots (off) → Butterworth 100 Hz (P / I) and PT1 50 Hz (D). Notches to be placed from blackbox spectra (expected lines 3×, 9×, 12× rotation frequency) |
+| Fast loop timing | ✅ | Runs at the end of the IMU DMA interrupt, hardware-timed by the sensor; real `dt` from the DWT cycle counter. Measured at 1 kHz: 996 Hz (ICM clock 0.4 % slow), period jitter ±0.1 µs, whole IMU chain 10.3 µs average / 11.2 µs max, i.e. 1.0 % CPU with the loop still empty. With the gyro filter chain and the blackbox, and the fast-path files built with `-O2` (the rest stays at `-O0` for debugging): 9.1 µs average / 9.4 µs max (0.9 % CPU), and 16.0 µs average / 20.7 µs max while recording (1.6 % CPU). At `-O0` the same code took 23 µs and 41 µs. Gyro noise at rest visibly lower than at 8 kHz (anti-alias filter 997 → 213 Hz) |
 | Rate PID + Quad-X mixer | 📋 | Target: stable ACRO flight before ANGLE |
-| Motor output (OneShot125, then DShot) | OneShot125 ✅, DShot 🔧 | OneShot125 pulses are fired by the fast loop itself (TIM8 one-pulse mode), so the output follows the IMU clock with a fixed delay instead of beating against a free-running 1 kHz timer; if the loop stops, the pulses stop and the ESCs cut the motors. ESC range calibration is a separate explicit procedure. Board pads M1..M8 mapped to TIM8 / TIM1 / TIM3 in the CubeMX config. Motor positions and spin directions verified on the bench with a radio-triggered one-by-one spin test (props off), quad-X props-out. ESC range calibration ✅ from the radio (disarmed, throttle high, SA+SD 2 s: motors pulse at 1 Hz as a props-on warning until throttle is lowered, then throttle passthrough; SA+SD or failsafe exits). Motors now respond over the full 0–100 % range; before it, the ESCs only responded between ≈ 15 % and ≈ 83 % (BLHeli default 1148/1832 µs ÷ 8) |
-| Arming, failsafe | ✅ | Verified on the bench: arm switch SF (latching), armed on a rising edge only (switch left on at boot or when the link comes back must be cycled first), refused if link quality is low, throttle is not low, or an accelerometer calibration is running or missing; disarmed on switch off or link timeout. Motor outputs do not depend on it yet |
+| Motor output (OneShot125, then DShot) | OneShot125 ✅, DShot 🔧 | OneShot125 pulses are fired by the fast loop itself (TIM8 one-pulse mode, verified on the bench: ESC arming, motor test, range calibration), so the output follows the IMU clock with a fixed delay instead of beating against a free-running 1 kHz timer; if the loop stops, the pulses stop and the ESCs cut the motors. ESC range calibration is a separate explicit procedure. Board pads M1..M8 mapped to TIM8 / TIM1 / TIM3 in the CubeMX config. Motor positions and spin directions verified on the bench with a radio-triggered one-by-one spin test (props off), quad-X props-out. ESC range calibration ✅ from the radio (disarmed, throttle high, SA+SD 2 s: motors pulse at 1 Hz as a props-on warning until throttle is lowered, then throttle passthrough; SA+SD or failsafe exits). Motors now respond over the full 0–100 % range; before it, the ESCs only responded between ≈ 15 % and ≈ 83 % (BLHeli default 1148/1832 µs ÷ 8) |
+| Arming, failsafe | ✅ | Verified on the bench: arm switch SF (latching), armed on a rising edge only (switch left on at boot or when the link comes back must be cycled first), refused if link quality is low, throttle is not low, an accelerometer calibration is running or missing, or the battery is critical; disarmed on switch off or link timeout. Motor outputs do not depend on it yet |
 | Angle loop (quaternion error) | 📋 | |
 | Barometer + altitude hold | 📋 | Complementary filter baro / vertical acceleration |
 | Optical flow position hold | 📋 | PMW3901 + VL53L1X |
-| Blackbox (SPI flash) | 📋 | Needed for tuning: raw / filtered gyro, setpoint, P / I / D / F, motor outputs, throttle, Vbat. W25Q128 on SPI2 (shared with the PMW3901) |
+| Blackbox (SPI flash) | 🔧 | Verified on the bench: chip detected, sessions opened and closed on arming, no lost frames, radio-triggered dump sends the expected size with its CRC. PC-side decoding of a real dump still to check. The W25Q128 sits on SPI2 and will be shared with the PMW3901. Recording runs while the drone is armed, and also in ESC calibration mode, where the throttle stick drives the 4 ESCs directly. With props on and the frame tied down, that mode is the bench mode for throttle sweeps. Each 52-byte frame (format v2) is captured at the loop rate (52 kB/s, ≈ 5.3 min on 16 MB) and holds raw and filtered gyro (P / I and D paths), raw accel, motor commands, sticks, loop execution time, battery voltage and battery alarm flags. `tools/blackbox.py` still reads v1 sessions (50 bytes, no battery voltage). Frames go from the fast loop into a lock-free 32 kB ring buffer, which the main loop flushes page by page. Sectors are erased ahead of the write pointer. Each session gets its own header, and the end of the data is found at boot. The current board has no RX on the debug UART, so dump and erase are triggered from the radio. `tools/blackbox.py` checks the CRC, splits the sessions and plots spectrograms and spectrum vs throttle maps. Still to add: setpoint, P / I / D / F |
+| Battery monitoring | 🔧 | Voltage reading verified on the bench (single-point gain trim against a multimeter, VDDA measured at 3.295 V); buzzer and alarms still to check. The ADC reads the divider and the internal reference in turn (VREFINT, factory-calibrated) at ~250 Hz each, so the reading does not depend on the 3.3 V rail. Two filters: 10 Hz (logged in the blackbox, for later voltage compensation) and 0.5 Hz (alarms). The cell count is fixed at build time and printed at boot. When a battery is plugged in, a voltage per cell outside 3.00–4.35 V flags a cell-count mismatch and locks the critical state until it is unplugged. A short beep confirms a healthy battery. The current board has no capacitor on the ADC pin, so ESC switching noise is filtered in software only; 1 µF is planned on the next board (≈ 17 Hz with the 9.1 kΩ divider). LiPo thresholds 3.50 V per cell (warning: two short beeps every 2 s) and 3.30 V per cell (critical: fast beeps, arming refused). A level must hold for 2 s before the state changes; the state can recover only when disarmed, with 0.1 V hysteresis. No battery (USB only) means no alarm and no arming refusal |
 | OSD | 📋 | |
 | GPS | 📋 | |
 | Coaxial X8 support | 📋 | |
@@ -228,11 +237,9 @@ Accelerometer offsets are deliberately **not** calibrated at boot: doing so woul
 
 ### Immediate next steps
 
-1. **ESC output bench check** at 1 kHz (pulses now fired by the loop): ESC arming, motor test, ESC calibration.
-2. **Gyro filtering:** low-pass first, notches placed from measured spectra.
-3. **Rate PID + mixer chain:** separate P / I, D and feedforward paths; PID sum limit, prioritized desaturation; stop pulse on every output whenever `Security_IsArmed()` is false.
-4. **Blackbox** (needed for tuning): raw and filtered gyro, setpoint, P / I / D / F per axis, motor outputs, throttle, battery voltage.
-5. **Bench measurements:** RPM vs throttle (acoustic spectrum of the blade-pass frequency), motor time constant (throttle step), frame resonances.
+1. **Blackbox and filter chain bench test:** chip detection, recording while armed, dump, decoding.
+2. **Bench measurements** (from the blackbox, props on, frame tied down): gyro spectrum vs throttle, RPM vs throttle, motor time constant (throttle step), frame resonances. Then place the notches and adjust the cutoffs.
+3. **Rate PID + mixer chain:** separate P / I, D and feedforward paths; PID sum limit, prioritized desaturation; stop pulse on every output whenever `Security_IsArmed()` is false. Setpoint and P / I / D / F are added to the blackbox frame.
 
 ### Known TODOs
 
@@ -248,7 +255,7 @@ Accelerometer offsets are deliberately **not** calibrated at boot: doing so woul
 ICM-42688-P driver, boot calibration, CRSF receiver, accelerometer 6-face calibration with flash storage.
 
 **Phase 2 — ACRO flight** *(next)*
-Loop rate set to 1 kHz (done, bench check pending), gyro and D-term filtering, rate PID with separate P / I, D and feedforward paths, mixer chain with prioritized desaturation, blackbox, bench measurements (RPM vs throttle, motor time constant, spectrum). The drone must be stable in ACRO before anything else.
+Loop rate set to 1 kHz with ESC pulses fired by the loop (done, verified on the bench), gyro and D-term filtering, rate PID with separate P / I, D and feedforward paths, mixer chain with prioritized desaturation, blackbox, bench measurements (RPM vs throttle, motor time constant, spectrum). The drone must be stable in ACRO before anything else.
 
 **Phase 3 — ANGLE flight**
 Gated Mahony, quaternion error in body frame, angle loop. Hover tests.
@@ -290,6 +297,23 @@ cmake --build --preset Debug
 
 ```sh
 ./flash_DFU.sh
+```
+
+### Blackbox readout
+
+The current LithCore only wires TX on the debug UART (UART5, 921600 baud), so dump and erase are triggered from the radio. Both require the drone disarmed, throttle low and the link OK:
+- **dump:** hold the right stick in the bottom-left corner together with SA (alone) for 2 s. Both LEDs stay on while sending. The dump is plain hex text: 16 bytes per line, each line prefixed with its address, and a CRC32 at the end. Any serial terminal log stays intact, and a lost line is detected. It takes about 40 s per MB, so ≈ 11 min for a full 16 MB;
+- **erase:** hold the right stick in the bottom-right corner together with SD (alone) for 5 s. The blue LED blinks during the erase, which takes about 40 s.
+
+The right stick is spring-centred, so it has to be held deliberately for the whole duration: a switch left in the wrong position cannot trigger either action.
+
+```sh
+pip install numpy matplotlib pyserial
+python3 tools/blackbox.py dump /dev/tty.usbserial-XXXX -o flight.bin   # listens, then trigger from the radio; CRC-checked
+python3 tools/blackbox.py fromlog terminal_log.txt -o flight.bin      # or extract it from a saved terminal log
+python3 tools/blackbox.py info flight.bin                              # sessions, loop rate, lost frames
+python3 tools/blackbox.py spectrum flight.bin -s 0 --field raw         # spectrogram + spectrum vs throttle
+python3 tools/blackbox.py csv flight.bin -s 0                          # physical units
 ```
 
 Debug outputs are enabled / disabled per subsystem with the `debug_*` flags in `global.c` (register readback, IMU data ~2 Hz, RC link quality and channels ~2 Hz, fast loop timing ~1 Hz, warnings) and are printed on the debug UART (UART5, 921600 baud).

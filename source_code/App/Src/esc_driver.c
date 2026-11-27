@@ -222,3 +222,11 @@ void ESC_Stop_All(void)
 {
     for (uint8_t p = 1; p <= 4U; p++) ESC_Set_Pad(p, 0);
 }
+
+/* Lecture de la dernière commande rangée (0..3000), utilisée par la blackbox
+ * depuis la fast loop. Lecture 16 bits alignée : atomique, pas de verrou. */
+uint16_t ESC_Get_Cmd(uint8_t pad)
+{
+    if (pad < 1U || pad > 4U) return 0U;
+    return esc_cmd[pad - 1U];
+}

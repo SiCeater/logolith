@@ -77,14 +77,14 @@
  * MACHINE D'ÉTAT
  * ═══════════════════════════════════════════════════════════════════════════
  *
- *   IDLE ──(SA+SD 2 s)──► WAIT_POSE ──(même face immobile 1 s)──► CAPTURE
+ *   IDLE ──(coin HG + SA+SD 2 s)──► WAIT_POSE ──(même face immobile 1 s)──► CAPTURE
  *                            ▲  ▲                                  │   │
  *                            │  └──────(mouvement / autre face)────┘   │
  *                            └────────(face mesurée 2 s, < 6/6)────────┘
  *                                                                      │
  *   IDLE ◄──(3 s d'affichage LED)── RESULT ◄──(6/6 : calcul + flash)───┘
  *
- *   Depuis WAIT_POSE ou CAPTURE : SA+SD 2 s ou timeout 5 min → IDLE (annulé).
+ *   Depuis WAIT_POSE ou CAPTURE : même geste 2 s ou timeout 5 min → IDLE (annulé).
  */
 
 #include "accel_calib.h"
@@ -173,6 +173,7 @@ void AccelCal_Feed(const int16_t a[3], const int16_t g[3])
             }
             win.aptp  = ap;
             win.gptp  = gp;
+            __DMB();            /* `win` entièrement écrit AVANT de lever le flag (voir -O2 ci-dessous) */
             win_ready = true;   /* en dernier : `win` est complet quand la boucle le voit */
         }
         acc.n = 0;
@@ -183,7 +184,9 @@ void AccelCal_Feed(const int16_t a[3], const int16_t g[3])
  * Coût : 3 soustractions + 9 multiplications-additions flottantes (FPU). */
 void AccelCal_Apply(const int16_t raw[3], float out[3])
 {
-    if (!active_valid) {
+    bool valid = active_valid;
+    __DMB();                    /* lire le flag AVANT les coefficients */
+    if (!valid) {
         /* Pas de calibration : conversion nominale ±16 g (2048 LSB/g). */
         const float s = ACAL_GRAVITY / ACAL_LSB_PER_G;
         out[0] = (float)raw[0] * s;
@@ -206,8 +209,12 @@ void AccelCal_Apply(const int16_t raw[3], float out[3])
 static void set_active(const accel_cal_t *c)
 {
     __disable_irq();
-    if (c) { active = *c; active_valid = true; }
-    else   { active_valid = false; }
+    /* L'ISR lit `active` à chaque échantillon : on l'invalide pendant la copie
+     * (l'ISR applique alors l'échelle nominale pour au plus un échantillon)
+     * au lieu de lui laisser voir une matrice à moitié recopiée. */
+    active_valid = false;
+    __DMB();
+    if (c) { active = *c; __DMB(); active_valid = true; }
     __enable_irq();
 }
 
@@ -255,7 +262,7 @@ static float        cap_sum[3];      /* somme des moyennes de fenêtres pendant 
 static bool         announced;       /* message "face déjà faite" déjà affiché */
 
 /* ── Déclencheur radio ─────────────────────────────────────────────────────
- * Renvoie true UNE SEULE FOIS quand SA + SD (+ throttle bas + lien RC OK) sont
+ * Renvoie true UNE SEULE FOIS quand SA + SD + stick droit coin haut-gauche (+ throttle bas + lien RC OK) sont
  * tenus ACAL_TRIG_HOLD_MS d'affilée. Il faut ensuite relâcher (condition
  * fausse au moins une fois) pour pouvoir redéclencher : ça évite qu'en gardant
  * les switches levés on démarre, annule, redémarre… en boucle.
@@ -277,6 +284,7 @@ static bool trigger_event(uint32_t now)
               !Security_IsArmed() &&                 /* jamais drone armé */
               rc_ch[ACAL_TRIG_CH_SA] > ACAL_TRIG_HIGH &&
               rc_ch[ACAL_TRIG_CH_SD] > ACAL_TRIG_HIGH &&
+              rc_right_stick_corner() == RC_CORNER_TOP_LEFT &&
               rc_axes.throttle < ACAL_TRIG_THROTTLE_MAX;
 
     if (!on) { trig_holding = false; trig_rearmed = true; return false; }
@@ -290,7 +298,7 @@ static bool trigger_event(uint32_t now)
 
 static void leds_off(void) { R_LED_Off(); B_LED_Off(); }
 
-/* debug_imu, debug_rc et debug_loop sont coupés pendant la calibration puis remis dans leur
+/* debug_imu, debug_rc, debug_loop et debug_bat sont coupés pendant la calibration puis remis dans leur
  * état d'avant.
  *   - debug_imu : le print se fait désormais hors ISR (ICM42688_Debug_Process),
  *     il ne fait plus perdre de DRDY, mais noierait les messages ACAL.
@@ -300,6 +308,7 @@ static void leds_off(void) { R_LED_Off(); B_LED_Off(); }
 static bool dbg_imu_saved   = false;   /* valeur de debug_imu avant la calibration */
 static bool dbg_rc_saved    = false;   /* valeur de debug_rc avant la calibration */
 static bool dbg_loop_saved  = false;   /* valeur de debug_loop avant la calibration */
+static bool dbg_bat_saved   = false;   /* valeur de debug_bat avant la calibration */
 static bool dbg_stashed     = false;   /* true = valeurs sauvegardées, à restaurer */
 
 /* Démarre l'accumulation côté ISR, en repartant d'une fenêtre vide.
@@ -309,10 +318,12 @@ static void feed_start(void)
     dbg_imu_saved = debug_imu;
     dbg_rc_saved  = debug_rc;
     dbg_loop_saved = debug_loop;
+    dbg_bat_saved  = debug_bat;
     dbg_stashed   = true;
     debug_imu     = false;
     debug_rc      = false;
     debug_loop    = false;
+    debug_bat     = false;
 
     __disable_irq();
     acc.n     = 0;
@@ -323,7 +334,7 @@ static void feed_start(void)
 
 static void feed_stop(void) { feeding = false; win_ready = false; }
 
-/* Remet debug_imu, debug_rc et debug_loop comme avant la calibration. Appelé au retour en
+/* Remet debug_imu, debug_rc, debug_loop et debug_bat comme avant la calibration. Appelé au retour en
  * ACAL_IDLE (annulation, ou fin des 3 s d'affichage du résultat) et pas dans
  * feed_stop : sinon les prints se mélangeraient aux messages du résultat. */
 static void dbg_restore(void)
@@ -332,6 +343,7 @@ static void dbg_restore(void)
         debug_imu   = dbg_imu_saved;
         debug_rc    = dbg_rc_saved;
         debug_loop  = dbg_loop_saved;
+        debug_bat   = dbg_bat_saved;
         dbg_stashed = false;
     }
 }
@@ -548,7 +560,7 @@ void AccelCal_Process(void)
             feed_start();
             state = ACAL_WAIT_POSE;
             cal_print("\n\r\n\rACAL : calibration accel 6 faces demarree. Poser le drone sur chaque face,"
-                      "\n\r       dans n'importe quel ordre, sans le toucher (SA+SD 2 s pour annuler).");
+                      "\n\r       dans n'importe quel ordre, sans le toucher (stick droit haut-gauche + SA+SD 2 s pour annuler).");
         }
         break;
 
@@ -573,7 +585,13 @@ void AccelCal_Process(void)
         }
 
         if (win_ready) {
+            /* Barrières : à -O2 (fichier compilé optimisé, cf. CMakeLists.txt),
+             * le compilateur peut avancer la lecture de `win` avant le test du
+             * flag, ou retarder l'écriture du flag après celle des données :
+             * `volatile` n'ordonne que les accès volatile entre eux. */
+            __DMB();
             win_t w = win;          /* copie locale, PUIS on libère la boîte aux lettres */
+            __DMB();
             win_ready = false;
             handle_window(&w);
         }
@@ -593,10 +611,10 @@ void AccelCal_Init(void)
 {
     if (g_config.flags & CONFIG_FLAG_ACCEL_CAL) {
         set_active(&g_config.accel);
-        cal_print("\n\rACAL : calibration accel chargee depuis la flash");
+        cal_print("\n\rACAL : calibration accel chargee depuis la flash\r\n");
     } else {
         set_active(NULL);
-        cal_print("\n\rACAL : /!\\ AUCUNE calibration accel (throttle bas + SA+SD 2 s pour calibrer)");
+        cal_print("\n\rACAL : /!\\ AUCUNE calibration accel (throttle bas, stick droit haut-gauche + SA+SD 2 s pour calibrer)\r\n");
     }
 }
 

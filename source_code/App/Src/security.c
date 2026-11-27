@@ -23,7 +23,22 @@
  *      - gaz en bas (< ARM_THROTTLE_MAX) ;
  *      - pas de calibration accel en cours ;
  *      - une calibration accel valide est chargée (sans elle l'horizon du
- *        futur mode ANGLE serait faux).
+ *        futur mode ANGLE serait faux) ;
+ *      - la calibration gyro du boot a réussi (sinon ~10 °/s de biais brut :
+ *        le drone tournerait en permanence sur lui-même) ;
+ *      - le gyro est au repos : |gyro_pi| < ARM_GYRO_REST_MAX_DPS sur chaque
+ *        axe. Le drone est posé quand on arme, il doit donc lire ~0. Ce test
+ *        attrape ce que la calibration du boot ne peut pas voir : une rotation
+ *        LENTE et RÉGULIÈRE pendant la calibration (drone porté en douceur)
+ *        passe le test d'immobilité (crête-crête et dérive faibles) mais est
+ *        apprise comme un biais. Résidu normal après calibration ≈ 0,2 °/s,
+ *        bruit ≈ 0,1 °/s RMS avant filtrage : 3 °/s laisse une large marge
+ *        tout en attrapant une calibration ratée (~10 °/s) ;
+ *      - batterie pas en état CRITIQUE (< 3,30 V/élément, ou BAT_CELLS
+ *        incohérent avec la batterie branchée, battery.c) et pas
+ *        en cours de détection (500 ms après le branchement). Batterie
+ *        absente (USB seul, banc) : pas de refus, les ESC ne sont de toute
+ *        façon pas alimentés.
  * 3. Désarmement immédiat si SF est baissé ou si le lien est perdu
  *    (FAILSAFE_ACTIVE, ~100 ms sans trame valide).
  *
@@ -43,11 +58,16 @@
 #include "remote_driver.h"
 #include "accel_calib.h"
 #include "esc_calib.h"
+#include "icm42688_driver.h"
+#include "gyro_filter.h"
+#include "battery.h"
 #include <string.h>
 
 #define ARM_SWITCH_CH       9U      /* index 9 = CH10 = SF (poussoir verrouillable) */
 #define ARM_SWITCH_HIGH     CRSF_CHANNEL_VALUE_MID   /* repos 191, actif ≈ 1792 */
 #define ARM_THROTTLE_MAX    0.05f   /* gaz < 5 % obligatoires pour armer */
+#define ARM_GYRO_REST_MAX_DPS   3.0f    /* gyro au repos exigé pour armer, par axe */
+#define ARM_DEG2RAD             0.01745329252f
 
 static bool armed     = false;
 static bool sw_prev   = true;   /* true au boot : SF levé au démarrage n'arme pas (règle 1) */
@@ -75,6 +95,17 @@ static const char *arm_refusal(void)
     if (AccelCal_InProgress())             return "calibration accel en cours";
     if (EscCal_InProgress())               return "calibration ESC en cours";
     if (!AccelCal_IsValid())               return "pas de calibration accel";
+    if (!ICM42688_GyroCalOk())             return "calibration gyro du boot ratee, redemarrer drone pose";
+    /* gyro_pi est produit par la fast loop (ISR) : chaque float est lu
+     * atomiquement, et un test de seuil axe par axe n'a pas besoin que les
+     * 3 axes viennent du même échantillon. */
+    for (uint8_t a = 0; a < 3U; a++) {
+        float r = gyro_pi[a];
+        if (r < 0.0f) r = -r;
+        if (r > ARM_GYRO_REST_MAX_DPS * ARM_DEG2RAD) return "gyro non nul au repos (drone qui bouge ou biais mal calibre)";
+    }
+    if (Battery_GetState() == BAT_CRITICAL)  return "batterie critique ou BAT_CELLS incoherent";
+    if (Battery_GetState() == BAT_DETECTING) return "batterie en cours de detection, reessayer";
     return NULL;
 }
 

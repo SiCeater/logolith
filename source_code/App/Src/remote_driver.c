@@ -362,6 +362,21 @@ static float pt1_update(pt1_state_t *s, float x, float dt, float fc)
     return s->y;
 }
 
+/* Coin du stick droit (voir remote_driver.h). Les deux axes doivent être en
+ * butée en même temps. */
+rc_corner_t rc_right_stick_corner(void)
+{
+    uint16_t r = rc_ch[RC_STICK_CH_ROLL];
+    uint16_t p = rc_ch[RC_STICK_CH_PITCH];
+    bool left = r < RC_STICK_LOW,  right = r > RC_STICK_HIGH;
+    bool down = p < RC_STICK_LOW,  up    = p > RC_STICK_HIGH;
+    if (up   && left)  return RC_CORNER_TOP_LEFT;
+    if (up   && right) return RC_CORNER_TOP_RIGHT;
+    if (down && left)  return RC_CORNER_BOTTOM_LEFT;
+    if (down && right) return RC_CORNER_BOTTOM_RIGHT;
+    return RC_CORNER_NONE;
+}
+
 bool rc_is_valid(void)
 {
     /* last_update_ms est écrit par l'IRQ USART2 : le lire AVANT get_ms(),

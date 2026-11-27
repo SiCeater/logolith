@@ -2,7 +2,8 @@
  * Calibration accéléromètre 6 positions, avec détection automatique des faces.
  *
  * Procédure (drone désarmé, moteurs à l'arrêt) :
- *   1. Throttle en bas, SA + SD en position haute pendant 2 s → la calibration démarre.
+ *   1. Throttle en bas, stick droit dans le coin HAUT-GAUCHE + SA + SD tenus 2 s
+ *      → la calibration démarre.
  *   2. Poser le drone sur une face (dessus, dessous, avant, arrière, gauche, droite),
  *      dans n'importe quel ordre, et ne plus y toucher.
  *        LED bleue clignotante : en attente d'une face immobile
@@ -11,7 +12,7 @@
  *      Un mouvement pendant la capture annule cette face (à refaire).
  *   3. Après la 6e face : calcul, vérification, sauvegarde en flash.
  *        LED bleue fixe 3 s : OK          LED rouge clignotante 3 s : échec
- *   Annuler : re-maintenir SA + SD 2 s (après les avoir relâchés), ou timeout 5 min.
+ *   Annuler : même geste (coin haut-gauche + SA + SD 2 s, après relâchement), ou timeout 5 min.
  *   Le détail (biais, échelles, fréquence IMU mesurée) est affiché sur la console debug.
  *
  * Modèle : a_cal [m/s²] = T · (raw − bias)
@@ -30,7 +31,10 @@
 
 /* ── Déclenchement radio (confirmé sur la radio de l'utilisateur) ──
  * Index 0-based dans rc_ch[] (CH5 = index 4). SA et SD sont des POUSSOIRS :
- * il faut les garder enfoncés TOUS LES DEUX pendant ACAL_TRIG_HOLD_MS.
+ * il faut les garder enfoncés TOUS LES DEUX pendant ACAL_TRIG_HOLD_MS, avec le
+ * stick droit tenu dans le coin HAUT-GAUCHE (rc_right_stick_corner) : le stick
+ * à ressort revient au centre, le geste ne peut pas partir par accident. La
+ * calibration ESC, elle, garde SA + SD + gaz EN HAUT (choix de l'utilisateur).
  * Valeurs ELRS : repos = 191, appuyé ≈ 1792 (2 positions ELRS = 1000/2000 µs).
  * Avec debug_rc = true, la console affiche les 12 canaux pour vérifier. */
 #define ACAL_TRIG_CH_SA             4U      /* CH5 = SA (poussoir) */

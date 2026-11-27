@@ -12,6 +12,7 @@
 #include "stm32f4xx_ll_utils.h"
 #include "accel_calib.h"
 #include "fast_loop.h"
+#include "led_driver.h"
  
 /* ═══════════════════════════════════════════════════════════════════════════
  * INSTANCE PUBLIQUE et BUFFERS DMA
@@ -51,6 +52,7 @@ static uint8_t dma_rx_buf[ICM42688_BURST_LEN];
 #define ICM42688_CS_HIGH()  LL_GPIO_SetOutputPin(ICM42688_CS_PORT, ICM42688_CS_PIN)
 
 static float accel_norm_ref_lsb = 2048.0f;   /* norme accel au repos (LSB, ±16g) */
+static bool  gyro_cal_ok = false;            /* résultat de la calibration gyro du boot */
 
 float ICM42688_GetAccelNormRefLsb(void) { return accel_norm_ref_lsb; }
 
@@ -330,6 +332,11 @@ static bool cal_measure(float g[3], float a[3])
     return still;
 }
 
+bool ICM42688_GyroCalOk(void)
+{
+    return gyro_cal_ok;
+}
+
 bool ICM42688_CalibrateGyro(void)
 {
     float g[3], a[3], r[3], bsum = 0.0f;
@@ -340,15 +347,25 @@ bool ICM42688_CalibrateGyro(void)
     if (debug_init) ST_PRINT("\n\rICM-42688-P : CALIBRATION GYRO (carte immobile)...");
     LL_mDelay(100);   /* établissement AAF / filtres UI */
 
-    for (uint8_t t = 0; t < CAL_MAX_ATTEMPTS && !still; t++) {
+    /* Attente de l'immobilité : fenêtres de CAL_NSAMPLES (0,5 s) répétées tant
+     * que le test échoue, jusqu'à CAL_TIMEOUT_MS. On peut donc brancher la
+     * batterie, poser le drone, et la calibration se fait dès qu'il ne bouge
+     * plus. LED rouge qui clignote = « j'attends que tu ne bouges plus ». */
+    uint32_t t0 = get_ms(), t_print = t0;
+    for (;;) {
         still = cal_measure(g, a);
-        if (!still) {
-            if (debug_init) ST_PRINT("\n\r  mouvement detecte, nouvel essai");
-            LL_mDelay(200);
+        if (still) break;
+        R_LED_Toggle();
+        uint32_t now = get_ms();
+        if ((now - t0) >= CAL_TIMEOUT_MS) break;
+        if (debug_init && (now - t_print) >= CAL_WAIT_PRINT_MS) {
+            t_print = now;
+            ST_PRINT("\n\r  mouvement detecte, j'attends l'immobilite...");
         }
     }
+    R_LED_Off();
     if (!still) {
-        if (debug_init) ST_PRINT("\n\rICM-42688-P : CALIBRATION GYRO FAIL (carte pas immobile)");
+        if (debug_init) ST_PRINT("\n\rICM-42688-P : CALIBRATION GYRO FAIL (jamais immobile en 20 s), ARMEMENT REFUSE : redemarrer drone pose");
         return false;
     }
 
@@ -827,7 +844,11 @@ void ICM42688_Init(void)
     /* ══════════════════════════════════════════════════════════════════════
      * ÉTAPE 9b : Calibration biais gyro (OFFSET_USER, Bank 4) + |a| de référence
      * ══════════════════════════════════════════════════════════════════════ */
-    (void)ICM42688_CalibrateGyro();   /* non bloquant : en cas d'échec, biais non compensé */
+    /* Bloquant tant que la carte bouge (CAL_TIMEOUT_MS au plus). En cas
+     * d'échec, le biais n'est pas compensé : gyro_cal_ok = false et
+     * security.c refuse l'armement (voler avec ~10 °/s de biais brut ferait
+     * dériver le drone en permanence, l'I-term ne le rattraperait qu'en partie). */
+    gyro_cal_ok = ICM42688_CalibrateGyro();
     
     /* ══════════════════════════════════════════════════════════════════════
      * ÉTAPE 10 : Préparation buffers DMA (burst read 13 octets)
@@ -1050,6 +1071,7 @@ void ICM42688_DMA_RX_Complete_Callback(void)
             dbg_snap.ay     = icm42688.ay;
             dbg_snap.az     = icm42688.az;
             dbg_snap.lost   = icm42688_dma_lost;
+            __DMB();            /* instantané complet avant le flag (fichier compilé en -O2) */
             dbg_snap_ready  = true;
         }
     }
@@ -1073,7 +1095,9 @@ void ICM42688_Debug_Process(void)
     if (!dbg_snap_ready) return;
 
     /* Copie locale puis libération immédiate du tampon pour l'ISR */
+    __DMB();                    /* lire le flag AVANT les données (fichier compilé en -O2) */
     icm_dbg_snap_t s = dbg_snap;
+    __DMB();
     dbg_snap_ready = false;
 
     /* Gyro brut → rad/s × 1000 sans flottant :
